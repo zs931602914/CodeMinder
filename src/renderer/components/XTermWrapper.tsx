@@ -97,9 +97,12 @@ const correctScrollDesync = (terminal: Terminal): (() => void) => {
 // ===== 滚动修复结束 =====
 
 // [fix] 打拼音时把拼音框整体左移到终端右缘内。根因：xterm 把组合串显示在 .composition-view 里，定位在光标处且不限宽
-// （CompositionHelper.updateCompositionElements，每次渲染都会重设 left），光标靠近右缘时拼音框越出终端，
+// （CompositionHelper.updateCompositionElements），光标靠近右缘时拼音框越出终端，
 // 被 .terminal-content 的 overflow:clip 整段裁掉，只剩前几个字母、看不到后面输了什么。
-// 这里监听 xterm 对拼音框的每一次定位，越界就左移；不动隐藏 textarea（候选窗在屏内由输入法自己保证）。
+// 这里监听拼音框的变化，越界就左移；不动隐藏 textarea（候选窗在屏内由输入法自己保证）。
+// 必须连 childList 一起监听：每多输一个字母 xterm 只改 textContent，重设的 left 仍是同一个光标位置——
+// 给内联样式赋相同的值不产生 mutation record，只监听 style 的话第二个字母起就再也不触发（回归探针
+// tools/ime-composition-probe.js 覆盖此场景）。
 const keepCompositionInView = (terminal: Terminal): (() => void) => {
   const view = terminal.element?.querySelector('.composition-view') as HTMLElement | null;
   const screen = terminal.element?.querySelector('.xterm-screen') as HTMLElement | null;
@@ -109,7 +112,7 @@ const keepCompositionInView = (terminal: Terminal): (() => void) => {
     if (parseFloat(view.style.left) > maxLeft) view.style.left = `${Math.max(0, maxLeft)}px`;
   };
   const observer = new MutationObserver(clamp);
-  observer.observe(view, { attributes: true, attributeFilter: ['style'] });
+  observer.observe(view, { attributes: true, attributeFilter: ['style'], childList: true });
   return () => observer.disconnect();
 };
 
