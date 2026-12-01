@@ -116,6 +116,33 @@ const keepCompositionInView = (terminal: Terminal): (() => void) => {
   return () => observer.disconnect();
 };
 
+// [fix] 纠正 xterm 渲染暂停卡死（「输出/输入到了却不显示，切标签/拖窗口才一次性刷出」）。
+// 根因：xterm RenderService 用 IntersectionObserver 监听 .xterm-screen，回调说「不可见」就置 _isPaused=true，
+// 之后所有重绘请求被直接丢弃（连 terminal.refresh() 也被丢），而解析照常进行；直到切标签/拖动窗口等几何变化
+// 触发观察器重新回调才恢复。线上日志实锤：停滞期间 onScroll（解析）持续、onRender 为零、rAF 与定时器正常。
+// 观察器为何对可见终端误报尚未定位，这里不再依赖它：当前标签可见（页面可见、屏幕有尺寸）却被暂停，就直接按
+// 「可见」恢复——与观察器正常回调走同一入口，会顺带补一次全量重绘。隐藏标签（无尺寸）仍保持暂停。
+const unpauseRenderWhenVisible = (terminal: Terminal, isVisible: () => boolean, diagId: string): (() => void) => {
+  const renderService = (terminal as any)._core?._renderService;
+  if (!renderService || typeof renderService._handleIntersectionChange !== 'function') return () => {};
+  let zeroSizeLoggedAt = 0;
+  const timer = setInterval(() => {
+    if (!renderService._isPaused || !isVisible() || document.visibilityState !== 'visible') return;
+    const rect = terminal.element?.querySelector('.xterm-screen')?.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) {
+      // 当前标签可见却被暂停、而屏幕没有尺寸：无法按「可见」恢复，只记录（限频 5s），用于区分误报的两种形态
+      if (performance.now() - zeroSizeLoggedAt > 5000) {
+        zeroSizeLoggedAt = performance.now();
+        console.log(`[diag] ${new Date().toISOString()} 当前标签被渲染暂停且屏幕无尺寸（未纠正） id=${diagId} screen=${Math.round(rect?.width ?? 0)}x${Math.round(rect?.height ?? 0)}`);
+      }
+      return;
+    }
+    console.log(`[diag] ${new Date().toISOString()} 可见终端被渲染暂停（IntersectionObserver 误判），已纠正 id=${diagId} screen=${Math.round(rect.width)}x${Math.round(rect.height)}`);
+    renderService._handleIntersectionChange({ isIntersecting: true });
+  }, 300);
+  return () => clearInterval(timer);
+};
+
 // [diag] 应用自己写 scrollTop 的时刻（问题定位后随其余 [diag] 埋点移除）
 const diagAppWrite = { fit: 0, hack: 0 };
 
@@ -216,6 +243,9 @@ export const XTermWrapper: React.FC<XTermWrapperProps> = React.memo(({
 
     // 光标靠近右缘时拼音框越界被裁，左移到终端内（见 keepCompositionInView）
     const undoCompositionClamp = keepCompositionInView(terminal);
+
+    // 当前标签可见却被 xterm 的 IntersectionObserver 暂停渲染时恢复（见 unpauseRenderWhenVisible）
+    const undoRenderUnpause = unpauseRenderWhenVisible(terminal, () => isActiveRef.current, terminalId.slice(0, 8));
 
     terminalRef.current = terminal;
     fitAddonRef.current = fitAddon;
@@ -504,6 +534,7 @@ export const XTermWrapper: React.FC<XTermWrapperProps> = React.memo(({
       resumeFollow.dispose();
       undoScrollGuard();
       undoCompositionClamp();
+      undoRenderUnpause();
       terminal.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
