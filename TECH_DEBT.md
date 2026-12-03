@@ -125,3 +125,31 @@ hasFocus()=false 或 hidden）→ 合成器停帧（点击/交互事件踢一帧
 - 每次 fit 都是「fit() 先 resize 到 N 列、再 resize 到 N−1 列」，终端挂载连做 3 次 fit = 6 次 xterm 重排 + 3 次 PTY
   resize，而每次 PTY resize 都会触发 pi 清屏重绘；可合并为一次
 - 触控、触控笔等未跟踪的输入方式，在跟随状态下滚动会被纠正① 拉回底部（鼠标、触控板、键盘不受影响）
+
+## 2026-12-03 第八轮: 防窥模式下滚轮向上翻阅，内容被拽回底部
+
+**症状**
+- 防窥模式下用滚轮往上翻历史，视图随后一行行往底部方向弹回；非防窥模式正常
+
+**根因（diag.log 归因 + 隔离复现台实锤）**
+- 11-26 加的滚动守卫 `correctScrollDesync` 用 DOM 实测行高把 `scrollTop` 换算成行号，xterm 自己换算用的是
+  `Viewport._currentRowHeight`，两者并不同源：xterm 把画布高度取整到整像素再均摊回每一行
+  （`css.cell.height = round(rows × device 行高 / dpr) / rows`），防窥 13px、行数 mod 3 = 1 时 DOM 行高 15.3229px，
+  xterm 内部却是 23 / 1.5 = 15.3333px。累积到约 735 行后两边取整差 1
+- 取整差 1 让守卫 ② `scrollToLine(Y+1)` → 公开 onScroll → `syncScrollArea` → 下一帧 xterm 重写滚动条并置
+  `_ignoreNextScrollEvent` → 该 scroll 事件被吞 → 守卫又算出 Y+2 → …… 每帧往底部爬一行，直到 400ms 内没有新的滚轮输入
+  （触控板惯性尾巴、持续滚动都会让它一直跑）
+- 非防窥 14px 行高 16px 整除，DOM 行高与 xterm 行高一致，不出现
+
+**修复（XTermWrapper.tsx `correctScrollDesync`）**
+- 行高改用 xterm 自己的 `_core.viewport._currentRowHeight`，不再量 DOM
+- ② 只在滚动条与视图错开 ≥ 半行时才补，亚半行的差不补（从结构上杜绝自激链）
+
+**验证**
+- `tools/scroll-wheel-probe.js`（注入守卫原文 + CDP 真实滚轮，13px / 49 行）：旧代码 9 项失败，修复后 6 个场景全过，
+  含「守卫 ② 仍能补上被 xterm 吞掉的滚动」「非防窥 14px 不受影响」两个对照
+- `tools/scroll-wheel-real-probe.js`（加载真实 bundle）：量出线上 DOM 行高 15.3229 与 xterm 行高 15.3333 的差；
+  旧 bundle 复现过一次，但该探针依赖帧时序、有偶发性，不作回归门禁
+
+**遗留**
+- `correctScrollDesync` 依赖 xterm 私有字段 `_core.viewport._currentRowHeight`（与 [diag] 探针同源），升级 xterm 时需复核

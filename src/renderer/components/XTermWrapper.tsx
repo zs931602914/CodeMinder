@@ -46,17 +46,22 @@ const resumeFollowAfterClearScrollback = (terminal: Terminal) =>
 //    （线上 45 分钟出现 21 次；视图在顶部时想往下滚却总被弹回顶部，也是它）→ 按滚动条所在的行把视图补过去。
 //
 // 代价：触控、触控笔等未跟踪的输入方式，在跟随状态下滚动会被 ① 拉回底部（鼠标、触控板、键盘不受影响）。
+//
+// [fix 2026-12-03] ② 换算行号必须用 xterm 自己的那个行高（Viewport._currentRowHeight），且只在滚动条与视图错开至少半行时才补。
+// 之前量 DOM 行高来换算：xterm 把画布高度取整到整像素再均摊回每一行，防窥（13px、行数 mod 3 = 1）时 DOM 行高 15.3229px，
+// xterm 内部却是 23/1.5 = 15.3333px，累积到约 735 行后两边取整差 1 → 守卫 scrollToLine(Y+1) → xterm 重写滚动条并置
+// _ignoreNextScrollEvent → 该 scroll 事件被吞 → 守卫又算出 Y+2 → … 每帧往底部爬一行，直到 400ms 内没有新的滚轮输入。
+// 表现为防窥模式下滚轮往上滚、内容往回弹（非防窥 14px 行高 16px 整除，两边一致，不出现）。回归探针 tools/scroll-wheel-probe.js。
 const correctScrollDesync = (terminal: Terminal): (() => void) => {
   const viewport = terminal.element?.querySelector('.xterm-viewport') as HTMLElement | null;
   if (!viewport) return () => {};
-  // 行高取自 DOM 渲染器的第一行（与 xterm 内部的 _currentRowHeight 同源）；量不到就不做纠正 ②
-  const rowHeight = (): number => {
-    const row = terminal.element?.querySelector('.xterm-rows > div') as HTMLElement | null;
-    return row ? row.getBoundingClientRect().height : 0;
-  };
+  // 与 xterm 换算滚动条行号用的是同一个数；取不到就不做纠正 ②
+  const rowHeight = (): number => (terminal as any)._core?.viewport?._currentRowHeight || 0;
   let wasFollowing = false; // capture 阶段记录：事件到来时视图是否正在跟随输出
   let byUser = false;       // capture 阶段记录：事件是否紧随本终端的用户滚动输入
   let row = -1;             // capture 阶段记录：滚动条所在的行
+  let scrollTop = 0;        // capture 阶段记录：滚动条位置
+  let rowH = 0;
   const before = (): void => {
     try {
       const buf = terminal.buffer.active;
@@ -67,8 +72,9 @@ const correctScrollDesync = (terminal: Terminal): (() => void) => {
       // 鼠标输入必须落在滚动条上：点击终端正文、侧边栏等不算滚动输入
       const hitsInput = input.kind === '鼠标' ? !!target && viewport.contains(target) : insideTerminal;
       byUser = performance.now() - input.at < 400 && hitsInput;
-      const h = rowHeight();
-      row = h > 0 ? Math.round(viewport.scrollTop / h) : -1;
+      rowH = rowHeight();
+      scrollTop = viewport.scrollTop;
+      row = rowH > 0 ? Math.round(scrollTop / rowH) : -1;
     } catch {
       wasFollowing = false; // 探测不到就什么都不做
       byUser = false;
@@ -80,8 +86,9 @@ const correctScrollDesync = (terminal: Terminal): (() => void) => {
       const buf = terminal.buffer.active;
       if (wasFollowing && !byUser && buf.viewportY < buf.baseY) {
         terminal.scrollToBottom(); // ①
-      } else if (byUser && row >= 0 && row !== buf.viewportY) {
-        terminal.scrollToLine(row); // ②
+      } else if (byUser && row >= 0 && Math.abs(scrollTop - buf.viewportY * rowH) >= rowH / 2) {
+        // ② 不到半行的差不补：补了会让 xterm 重写滚动条、随后的 scroll 事件又被吞，再补就会每帧一行地往一个方向跑
+        terminal.scrollToLine(row);
       }
     } catch {
       // 修复失败不得影响滚动
